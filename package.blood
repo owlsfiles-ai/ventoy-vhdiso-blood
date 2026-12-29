@@ -1,0 +1,5 @@
+Package {
+    name: "ventoy_vhdiso"
+    version: "0.1.0"
+    entry: "ventoy_vhdiso.main"
+}

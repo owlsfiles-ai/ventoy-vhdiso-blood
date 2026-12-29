@@ -1,0 +1,923 @@
+namespace ventoy_vhdiso
+
+// ventoy-vhdiso (Blood edition): build ventoy_vhdboot.img, the ISO
+// template Ventoy uses to boot a Windows VHD/VHDX file.
+// Re-implements mkvhdboot.sh from ventoy/vhdiso (GPL-3.0) with a
+// built-in ISO 9660 + El Torito writer instead of mkisofs:
+//   mkisofs -d -R -U -max-iso9660-filenames -D -no-emul-boot
+//           -boot-load-size N -b boot/etfsboot.com
+//           -eltorito-alt-boot -no-emul-boot -e efi.img
+// Deliberate differences: plain ISO 9660 names (upper-case, ;1
+// version suffix, up to 31 chars), no Rock Ridge / Joliet. That is
+// the classic Windows-install-ISO layout BOOTMGR and UEFI read.
+// Files must be < 4 GiB (single extent).
+//
+// The template files themselves (BOOTMGR, BCD, etfsboot.com, efi.img)
+// originate from a Windows ISO and are NOT open source, so they are
+// not bundled here: supply a template directory extracted from the
+// upstream ventoy_vhdboot release or your own Windows media. If
+// boot/bcd is missing it is copied from efi/microsoft/boot/bcd,
+// exactly like upstream's hard link.
+
+pub fn usage() -> str {
+    "ventoy-vhdiso 0.1.0 (Blood edition) — Ventoy VHD boot ISO builder\n\nUSAGE:\n  ventoy-vhdiso build TEMPLATE_DIR [-o ventoy_vhdboot.img] [--force]\n  ventoy-vhdiso verify-template TEMPLATE_DIR\n  ventoy-vhdiso inspect IMAGE.img\n  ventoy-vhdiso --help | --version\n\nTEMPLATE_DIR must contain (from a Windows ISO / upstream release):\n  BOOTMGR, boot/etfsboot.com, efi.img, efi/microsoft/boot/bcd\nboot/bcd is copied from efi/microsoft/boot/bcd when missing.\nThe result is a BIOS+UEFI El Torito ISO 9660 image; no mkisofs needed.\n"
+}
+
+pub fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+// kind: 0 = dir, 1 = file at src_path, 2 = inline bytes in data
+pub struct Entry {
+    rel: str,
+    size: u64,
+    kind: u64,
+    src_path: str,
+    data: Vec<u8>,
+}
+
+pub fn parent_of(rel: str) -> str {
+    let parts = rel.split("/")
+    if parts.len() <= 1 {
+        return ""
+    }
+    let s = parts[0].clone()
+    let i: u64 = 1
+    while i + 1 < parts.len() {
+        s = "${s}/${parts[i]}"
+        i = i + 1
+    }
+    s
+}
+
+pub fn leaf_of(rel: str) -> str {
+    let parts = rel.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    let v = std.bytes.Bytes.into_vec(move buf)
+    let r = try { std.text.from_utf8(v)? } catch { std.Malformed { .. } => "" }
+    r
+}
+
+// ISO 9660 name for one path component (without ;1).
+pub fn iso_name(leaf: str, is_dir: bool) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < leaf.len() && buf.len() < 31 {
+        let b = leaf.byte(i)
+        let up = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        let keep = (up >= 65u8 && up <= 90u8) || (up >= 48u8 && up <= 57u8) || up == 95u8
+            || (up == 46u8 && !is_dir && buf.len() > 0)
+        buf.push_byte(if keep { up } else { 95u8 })
+        i = i + 1
+    }
+    if buf.len() == 0 {
+        buf.push_byte(95u8)
+    }
+    let v = std.bytes.Bytes.into_vec(move buf)
+    let r = try { std.text.from_utf8(v)? } catch { std.Malformed { .. } => "_" }
+    r
+}
+
+pub fn record_name(e: Entry) -> str {
+    let name = iso_name(leaf_of(e.rel), e.kind == 0)
+    if e.kind == 0 {
+        name
+    } else if name.contains(".") {
+        "${name};1"
+    } else {
+        "${name}.;1"
+    }
+}
+
+pub fn collect_into(dir: str, prefix: str, mut entries: Vec<Entry>, mut err: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if err[0] != "" {
+        return
+    }
+    let items = std.sys.Fs.list(dir)?
+    let i: u64 = 0
+    while i < items.len() {
+        let name = items[i].name.clone()
+        let kind = items[i].kind
+        let path = "${dir}/${name}"
+        let rel = if prefix == "" { name.clone() } else { "${prefix}/${name}" }
+        if kind == std.sys.FileKind.Symlink {
+            err[0] = "${path} is a symlink; copy its target into the template instead"
+            return
+        }
+        let st = std.sys.Fs.stat(path)?
+        if kind == std.sys.FileKind.Dir {
+            entries.push(Entry { rel: rel.clone(), size: 0, kind: 0, src_path: "", data: Vec.new() })
+            collect_into(path, rel, mut entries, mut err)?
+        } else if kind == std.sys.FileKind.File {
+            if st.len > 4294967295 {
+                err[0] = "${path} is ${st.len} bytes; ISO 9660 single-extent files must be < 4 GiB"
+                return
+            }
+            entries.push(Entry { rel: rel, size: st.len, kind: 1, src_path: path, data: Vec.new() })
+        } else {
+            err[0] = "${path} is not a regular file or directory"
+            return
+        }
+        i = i + 1
+    }
+}
+
+pub fn sort_entries(mut entries: Vec<Entry>) {
+    entries.sort_by(|x, y| if x.rel < y.rel { std.Ordering.Less } else if x.rel > y.rel { std.Ordering.Greater } else { std.Ordering.Equal })
+}
+
+pub fn find_entry(entries: Vec<Entry>, rel_lower: str) -> i64 {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].kind != 0 && lower_ascii(entries[i].rel) == rel_lower {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    0 - 1
+}
+
+// ---------- byte helpers ----------
+pub fn put_u16le(mut b: Vec<u8>, at: u64, v: u64) {
+    b[at] = (v % 256).to_u8()
+    b[at + 1] = ((v / 256) % 256).to_u8()
+}
+
+pub fn put_u16be(mut b: Vec<u8>, at: u64, v: u64) {
+    b[at] = ((v / 256) % 256).to_u8()
+    b[at + 1] = (v % 256).to_u8()
+}
+
+pub fn put_u32le(mut b: Vec<u8>, at: u64, v: u64) {
+    b[at] = (v % 256).to_u8()
+    b[at + 1] = ((v / 256) % 256).to_u8()
+    b[at + 2] = ((v / 65536) % 256).to_u8()
+    b[at + 3] = ((v / 16777216) % 256).to_u8()
+}
+
+pub fn put_u32be(mut b: Vec<u8>, at: u64, v: u64) {
+    b[at] = ((v / 16777216) % 256).to_u8()
+    b[at + 1] = ((v / 65536) % 256).to_u8()
+    b[at + 2] = ((v / 256) % 256).to_u8()
+    b[at + 3] = (v % 256).to_u8()
+}
+
+pub fn put_both16(mut b: Vec<u8>, at: u64, v: u64) {
+    put_u16le(mut b, at, v)
+    put_u16be(mut b, at + 2, v)
+}
+
+pub fn put_both32(mut b: Vec<u8>, at: u64, v: u64) {
+    put_u32le(mut b, at, v)
+    put_u32be(mut b, at + 4, v)
+}
+
+pub fn put_str(mut b: Vec<u8>, at: u64, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        b[at + i] = s.byte(i)
+        i = i + 1
+    }
+}
+
+pub fn le16(data: Vec<u8>, at: u64) -> u64 {
+    data[at].to_u64() + data[at + 1].to_u64() * 256
+}
+
+pub fn le32(data: Vec<u8>, at: u64) -> u64 {
+    data[at].to_u64() + data[at + 1].to_u64() * 256 + data[at + 2].to_u64() * 65536 + data[at + 3].to_u64() * 16777216
+}
+
+pub fn sectors_for(bytes: u64) -> u64 {
+    (bytes + 2047) / 2048
+}
+
+pub fn record_len(name_len: u64) -> u64 {
+    33 + name_len + (if name_len % 2 == 0 { 1 } else { 0 })
+}
+
+pub fn dir_record(extent: u64, size: u64, is_dir: bool, name: Vec<u8>) -> Vec<u8> {
+    let len = record_len(name.len())
+    let r: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    r[0] = len.to_u8()
+    put_both32(mut r, 2, extent)
+    put_both32(mut r, 10, size)
+    r[18] = 126u8
+    r[19] = 12u8
+    r[20] = 29u8
+    r[25] = if is_dir { 2u8 } else { 0u8 }
+    put_both16(mut r, 28, 1)
+    r[32] = name.len().to_u8()
+    let i: u64 = 0
+    while i < name.len() {
+        r[33 + i] = name[i]
+        i = i + 1
+    }
+    r
+}
+
+// Layout kept in parallel vectors (Blood has no map literal ergonomics
+// worth the complexity here; entry counts are small).
+pub struct Layout {
+    dirs: Vec<str>,
+    dir_extent: Vec<u64>,
+    dir_size: Vec<u64>,
+    file_extent: Vec<u64>,
+    catalog_sector: u64,
+    path_table_size: u64,
+    path_table_l: u64,
+    path_table_m: u64,
+    total_sectors: u64,
+    error: str,
+}
+
+pub fn dir_index(dirs: Vec<str>, d: str) -> u64 {
+    let i: u64 = 0
+    while i < dirs.len() {
+        if dirs[i] == d {
+            return i
+        }
+        i = i + 1
+    }
+    0
+}
+
+// Child entry indices of a directory, sorted by ISO record name.
+pub fn children_of(entries: Vec<Entry>, parent: str) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < entries.len() {
+        if parent_of(entries[i].rel) == parent {
+            idx.push(i)
+        }
+        i = i + 1
+    }
+    // insertion sort by record name
+    let a: u64 = 1
+    while a < idx.len() {
+        let b = a
+        while b > 0 && record_name(entries[idx[b]]) < record_name(entries[idx[b - 1]]) {
+            let tmp = idx[b]
+            idx[b] = idx[b - 1]
+            idx[b - 1] = tmp
+            b = b - 1
+        }
+        a = a + 1
+    }
+    idx
+}
+
+pub fn layout(entries: Vec<Entry>) -> Layout {
+    // ISO-name collisions within a directory
+    let i: u64 = 0
+    while i < entries.len() {
+        let j = i + 1
+        while j < entries.len() {
+            if parent_of(entries[i].rel) == parent_of(entries[j].rel)
+                && record_name(entries[i]) == record_name(entries[j]) {
+                return Layout { dirs: Vec.new(), dir_extent: Vec.new(), dir_size: Vec.new(), file_extent: Vec.new(), catalog_sector: 0, path_table_size: 0, path_table_l: 0, path_table_m: 0, total_sectors: 0, error: "'${entries[i].rel}' and '${entries[j].rel}' map to the same ISO 9660 name; rename one" }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    // directories breadth-first
+    let dirs: Vec<str> = [""]
+    let di: u64 = 0
+    while di < dirs.len() {
+        let children = children_of(entries, dirs[di].clone())
+        let c: u64 = 0
+        while c < children.len() {
+            if entries[children[c]].kind == 0 {
+                dirs.push(entries[children[c]].rel.clone())
+            }
+            c = c + 1
+        }
+        di = di + 1
+    }
+    let pt_size: u64 = 0
+    let d: u64 = 0
+    while d < dirs.len() {
+        let name_len: u64 = if dirs[d] == "" { 1 } else { iso_name(leaf_of(dirs[d]), true).len() }
+        pt_size = pt_size + 8 + name_len + (name_len % 2)
+        d = d + 1
+    }
+    let dir_size: Vec<u64> = Vec.new()
+    let d2: u64 = 0
+    while d2 < dirs.len() {
+        let size: u64 = 0
+        let lens: Vec<u64> = [record_len(1), record_len(1)]
+        let children = children_of(entries, dirs[d2].clone())
+        let c: u64 = 0
+        while c < children.len() {
+            lens.push(record_len(record_name(entries[children[c]]).len()))
+            c = c + 1
+        }
+        let r: u64 = 0
+        while r < lens.len() {
+            let in_sector = size % 2048
+            if in_sector + lens[r] > 2048 {
+                size = size + (2048 - in_sector)
+            }
+            size = size + lens[r]
+            r = r + 1
+        }
+        dir_size.push(sectors_for(size) * 2048)
+        d2 = d2 + 1
+    }
+    let pt_l: u64 = 19
+    let pt_sectors = sectors_for(pt_size)
+    let pt_m = pt_l + pt_sectors
+    let catalog = pt_m + pt_sectors
+    let next = catalog + 1
+    let dir_extent: Vec<u64> = Vec.new()
+    let d3: u64 = 0
+    while d3 < dirs.len() {
+        dir_extent.push(next)
+        next = next + sectors_for(dir_size[d3])
+        d3 = d3 + 1
+    }
+    let file_extent: Vec<u64> = Vec.filled<u64>(entries.len(), 0)
+    let f: u64 = 0
+    while f < entries.len() {
+        if entries[f].kind != 0 {
+            file_extent[f] = next
+            if entries[f].size > 0 {
+                next = next + sectors_for(entries[f].size)
+            }
+        }
+        f = f + 1
+    }
+    Layout { dirs: dirs, dir_extent: dir_extent, dir_size: dir_size, file_extent: file_extent, catalog_sector: catalog, path_table_size: pt_size, path_table_l: pt_l, path_table_m: pt_m, total_sectors: next, error: "" }
+}
+
+pub fn path_table(entries: Vec<Entry>, lay: Layout, big_endian: bool) -> Vec<u8> {
+    let outb: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < lay.dirs.len() {
+        let d = lay.dirs[i].clone()
+        let name: Vec<u8> = if d == "" { [0u8] } else { std.bytes.of_str(iso_name(leaf_of(d), true)) }
+        let parent_idx: u64 = if d == "" { 1 } else { dir_index(lay.dirs, parent_of(d)) + 1 }
+        outb.push(name.len().to_u8())
+        outb.push(0u8)
+        let hdr: Vec<u8> = Vec.filled<u8>(6, 0u8)
+        if big_endian {
+            put_u32be(mut hdr, 0, lay.dir_extent[i])
+            put_u16be(mut hdr, 4, parent_idx)
+        } else {
+            put_u32le(mut hdr, 0, lay.dir_extent[i])
+            put_u16le(mut hdr, 4, parent_idx)
+        }
+        let h: u64 = 0
+        while h < 6 {
+            outb.push(hdr[h])
+            h = h + 1
+        }
+        let n: u64 = 0
+        while n < name.len() {
+            outb.push(name[n])
+            n = n + 1
+        }
+        if name.len() % 2 == 1 {
+            outb.push(0u8)
+        }
+        i = i + 1
+    }
+    let _unused = entries.len()
+    outb
+}
+
+pub fn boot_catalog(entries: Vec<Entry>, lay: Layout, mut err: Vec<str>) -> Vec<u8> {
+    let etfs_i = find_entry(entries, "boot/etfsboot.com")
+    let efi_i = find_entry(entries, "efi.img")
+    if etfs_i < 0 {
+        err[0] = "template is missing boot/etfsboot.com (BIOS boot image)"
+        return Vec.new()
+    }
+    if efi_i < 0 {
+        err[0] = "template is missing efi.img (UEFI boot image)"
+        return Vec.new()
+    }
+    let etfs = entries[etfs_i.to_u64()]
+    let efi = entries[efi_i.to_u64()]
+    if etfs.size == 0 || etfs.size % 512 != 0 || etfs.size / 512 > 65535 {
+        err[0] = "boot/etfsboot.com is ${etfs.size} bytes; expected a multiple of 512 (2048 or 4096)"
+        return Vec.new()
+    }
+    if efi.size == 0 || efi.size % 512 != 0 || efi.size / 512 > 65535 {
+        err[0] = "efi.img is ${efi.size} bytes; expected a non-zero multiple of 512"
+        return Vec.new()
+    }
+    let cat: Vec<u8> = Vec.filled<u8>(2048, 0u8)
+    cat[0] = 1u8
+    cat[1] = 0u8
+    cat[30] = 85u8
+    cat[31] = 170u8
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < 16 {
+        sum = sum + le16(cat, i * 2)
+        i = i + 1
+    }
+    put_u16le(mut cat, 28, (65536 - sum % 65536) % 65536)
+    // BIOS default entry
+    cat[32] = 136u8
+    cat[33] = 0u8
+    put_u16le(mut cat, 38, etfs.size / 512)
+    put_u32le(mut cat, 40, lay.file_extent[etfs_i.to_u64()])
+    // UEFI section header (final)
+    cat[64] = 145u8
+    cat[65] = 239u8
+    put_u16le(mut cat, 66, 1)
+    cat[94] = 85u8
+    cat[95] = 170u8
+    let sum2: u64 = 0
+    let j: u64 = 0
+    while j < 16 {
+        sum2 = sum2 + le16(cat, 64 + j * 2)
+        j = j + 1
+    }
+    put_u16le(mut cat, 92, (65536 - sum2 % 65536) % 65536)
+    // UEFI entry
+    cat[96] = 136u8
+    cat[97] = 0u8
+    put_u16le(mut cat, 102, efi.size / 512)
+    put_u32le(mut cat, 104, lay.file_extent[efi_i.to_u64()])
+    cat
+}
+
+pub fn pvd(volume_id: str, lay: Layout) -> Vec<u8> {
+    let s: Vec<u8> = Vec.filled<u8>(2048, 0u8)
+    s[0] = 1u8
+    put_str(mut s, 1, "CD001")
+    s[6] = 1u8
+    let i: u64 = 8
+    while i < 72 {
+        s[i] = 32u8
+        i = i + 1
+    }
+    put_str(mut s, 40, iso_name(volume_id, true))
+    put_both32(mut s, 80, lay.total_sectors)
+    put_both16(mut s, 120, 1)
+    put_both16(mut s, 124, 1)
+    put_both16(mut s, 128, 2048)
+    put_both32(mut s, 132, lay.path_table_size)
+    put_u32le(mut s, 140, lay.path_table_l)
+    put_u32be(mut s, 148, lay.path_table_m)
+    let root = dir_record(lay.dir_extent[0], lay.dir_size[0], true, [0u8])
+    let r: u64 = 0
+    while r < root.len() {
+        s[156 + r] = root[r]
+        r = r + 1
+    }
+    let j: u64 = 190
+    while j < 702 {
+        s[j] = 32u8
+        j = j + 1
+    }
+    put_str(mut s, 813, "2026122900000000")
+    put_str(mut s, 830, "2026122900000000")
+    put_str(mut s, 847, "0000000000000000")
+    put_str(mut s, 864, "0000000000000000")
+    s[881] = 1u8
+    s
+}
+
+pub fn boot_record(catalog_sector: u64) -> Vec<u8> {
+    let s: Vec<u8> = Vec.filled<u8>(2048, 0u8)
+    s[0] = 0u8
+    put_str(mut s, 1, "CD001")
+    s[6] = 1u8
+    put_str(mut s, 7, "EL TORITO SPECIFICATION")
+    put_u32le(mut s, 71, catalog_sector)
+    s
+}
+
+pub fn write_sector(fd: std.os.Fd, sector: u64, data: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let r = try { let _n = std.sys.Fs.write_at(fd, sector * 2048, data)?; true } catch { std.sys.IoError { .. } => false }
+    r
+}
+
+pub fn copy_file_at(out_fd: std.os.Fd, sector: u64, src_path: str, size: u64) -> bool needs { std.sys.Fs } {
+    let opened = try { std.sys.Fs.open(src_path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return false }
+    let src_fd = opened
+    let ok = true
+    let pos: u64 = 0
+    while pos < size && ok {
+        let want: u64 = if size - pos < 1048576 { size - pos } else { 1048576 }
+        let buf = std.bytes.Bytes.new()
+        let got = try { std.sys.Fs.read_at(src_fd, pos, want, mut buf)? } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 {
+            ok = false
+        } else {
+            let bytes = std.bytes.Bytes.into_vec(move buf)
+            let wok = try { let _n = std.sys.Fs.write_at(out_fd, sector * 2048 + pos, bytes)?; true } catch { std.sys.IoError { .. } => false }
+            if !wok {
+                ok = false
+            }
+            pos = pos + got
+        }
+    }
+    let _closed = try { std.sys.Fs.close(move src_fd)?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+pub fn build_iso(entries: Vec<Entry>, volume_id: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let lay = layout(entries)
+    if lay.error != "" {
+        std.sys.Stdio.eprintln("error: ${lay.error}")
+        return 1u8
+    }
+    let err: Vec<str> = [""]
+    let catalog = boot_catalog(entries, lay, mut err)
+    if err[0] != "" {
+        std.sys.Stdio.eprintln("error: ${err[0]}")
+        return 1u8
+    }
+    let parent = try { std.path.parent(out_path)? } catch { std.NotFound { .. } => "" }
+    if parent != "" && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let fd = std.sys.Fs.open(out_path, std.sys.OpenHow.Truncate)?
+    let ok = true
+    let tok = try { std.sys.Fs.truncate(fd, lay.total_sectors * 2048)?; true } catch { std.sys.IoError { .. } => false }
+    if !tok {
+        ok = false
+    }
+    if ok && !write_sector(fd, 16, pvd(volume_id, lay)) {
+        ok = false
+    }
+    if ok && !write_sector(fd, 17, boot_record(lay.catalog_sector)) {
+        ok = false
+    }
+    if ok {
+        let term: Vec<u8> = Vec.filled<u8>(2048, 0u8)
+        term[0] = 255u8
+        put_str(mut term, 1, "CD001")
+        term[6] = 1u8
+        if !write_sector(fd, 18, term) {
+            ok = false
+        }
+    }
+    if ok && !write_sector(fd, lay.path_table_l, path_table(entries, lay, false)) {
+        ok = false
+    }
+    if ok && !write_sector(fd, lay.path_table_m, path_table(entries, lay, true)) {
+        ok = false
+    }
+    if ok && !write_sector(fd, lay.catalog_sector, catalog) {
+        ok = false
+    }
+    // directories
+    let di: u64 = 0
+    while di < lay.dirs.len() && ok {
+        let d = lay.dirs[di].clone()
+        let parent = parent_of(d)
+        let pidx = dir_index(lay.dirs, parent)
+        let data: Vec<u8> = Vec.new()
+        let records: Vec<Vec<u8>> = Vec.new()
+        records.push(dir_record(lay.dir_extent[di], lay.dir_size[di], true, [0u8]))
+        records.push(dir_record(lay.dir_extent[pidx], lay.dir_size[pidx], true, [1u8]))
+        let children = children_of(entries, d)
+        let c: u64 = 0
+        while c < children.len() {
+            let e = entries[children[c]]
+            let extent: u64 = 0
+            let size: u64 = 0
+            if e.kind == 0 {
+                let ci = dir_index(lay.dirs, e.rel)
+                extent = lay.dir_extent[ci]
+                size = lay.dir_size[ci]
+            } else {
+                extent = lay.file_extent[children[c]]
+                size = e.size
+            }
+            records.push(dir_record(extent, size, e.kind == 0, std.bytes.of_str(record_name(e))))
+            c = c + 1
+        }
+        let r: u64 = 0
+        while r < records.len() {
+            let in_sector = data.len() % 2048
+            if in_sector + records[r].len() > 2048 {
+                let pad = 2048 - in_sector
+                let p: u64 = 0
+                while p < pad {
+                    data.push(0u8)
+                    p = p + 1
+                }
+            }
+            let b: u64 = 0
+            while b < records[r].len() {
+                data.push(records[r][b])
+                b = b + 1
+            }
+            r = r + 1
+        }
+        if !write_sector(fd, lay.dir_extent[di], data) {
+            ok = false
+        }
+        di = di + 1
+    }
+    // files
+    let files: u64 = 0
+    let f: u64 = 0
+    while f < entries.len() && ok {
+        let e = entries[f]
+        if e.kind != 0 {
+            files = files + 1
+            if e.kind == 2 {
+                if e.data.len() > 0 && !write_sector(fd, lay.file_extent[f], e.data) {
+                    ok = false
+                }
+            } else if e.size > 0 {
+                if !copy_file_at(fd, lay.file_extent[f], e.src_path, e.size) {
+                    ok = false
+                }
+            }
+        }
+        f = f + 1
+    }
+    std.sys.Fs.close(move fd)?
+    if !ok {
+        std.sys.Stdio.eprintln("error: failed writing ${out_path}")
+        return 1u8
+    }
+    out("${out_path}: ${files} file(s), ${lay.total_sectors} sectors (${lay.total_sectors * 2048} bytes), BIOS+UEFI El Torito boot\n")?
+    0u8
+}
+
+// ---------- inspect ----------
+pub fn read_sector(fd: std.os.Fd, sector: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    let _got = try { std.sys.Fs.read_at(fd, sector * 2048, 2048, mut buf)? } catch { std.sys.IoError { .. } => 0 }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn field_str(data: Vec<u8>, at: u64, width: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < width && at + i < data.len() && data[at + i] != 0u8 {
+        buf.push_byte(data[at + i])
+        i = i + 1
+    }
+    let v = std.bytes.Bytes.into_vec(move buf)
+    let s = try { std.text.from_utf8(v)? } catch { std.Malformed { .. } => "" }
+    s
+}
+
+pub fn walk(fd: std.os.Fd, extent: u64, size: u64, prefix: str, depth: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if depth > 16 {
+        std.sys.Stdio.eprintln("error: directory nesting too deep (corrupt image?)")
+        return false
+    }
+    if size > 67108864 {
+        std.sys.Stdio.eprintln("error: directory claims ${size} bytes; refusing to read it (corrupt image?)")
+        return false
+    }
+    let data: Vec<u8> = Vec.new()
+    let sector = extent
+    while data.len() < size {
+        let chunk = read_sector(fd, sector)
+        if chunk.len() < 2048 {
+            std.sys.Stdio.eprintln("error: cannot read sector ${sector}")
+            return false
+        }
+        let i: u64 = 0
+        while i < 2048 {
+            data.push(chunk[i])
+            i = i + 1
+        }
+        sector = sector + 1
+    }
+    let pos: u64 = 0
+    while pos < size {
+        let len = data[pos].to_u64()
+        if len == 0 {
+            pos = (pos / 2048 + 1) * 2048
+        } else {
+            if pos + len > size || len < 34 {
+                std.sys.Stdio.eprintln("error: corrupt directory record")
+                return false
+            }
+            let rec_extent = le32(data, pos + 2)
+            let rec_size = le32(data, pos + 10)
+            let is_dir = data[pos + 25] % 4 >= 2
+            let name_len = data[pos + 32].to_u64()
+            let name = field_str(data, pos + 33, name_len)
+            let is_dot = name_len == 1 && (data[pos + 33] == 0u8 || data[pos + 33] == 1u8)
+            if !is_dot {
+                let path = if prefix == "" { name.clone() } else { "${prefix}/${name}" }
+                let slash = if is_dir { "/" } else { "" }
+                let _printed = try { out("  ${path}${slash} ${rec_size} (extent ${rec_extent})\n")?; true } catch { std.sys.IoError { .. } => false }
+                if is_dir {
+                    if !walk(fd, rec_extent, rec_size, path, depth + 1) {
+                        return false
+                    }
+                }
+            }
+            pos = pos + len
+        }
+    }
+    true
+}
+
+pub fn print_catch(s: str) needs { std.sys.Stdio } {
+    let _printed = try { out(s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn inspect_iso(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if st.len < 19 * 2048 || st.len % 2048 != 0 {
+        std.sys.Stdio.eprintln("error: ${path} is ${st.len} bytes; not a whole number of 2048-byte ISO sectors")
+        return 1u8
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let pvd_sec = read_sector(fd, 16)
+    let code: u8 = 0
+    if pvd_sec.len() < 2048 || pvd_sec[0] != 1u8 || field_str(pvd_sec, 1, 5) != "CD001" {
+        std.sys.Stdio.eprintln("error: no ISO 9660 primary volume descriptor at sector 16")
+        code = 1u8
+    } else {
+        let volume_id = field_str(pvd_sec, 40, 32).trim()
+        let total = le32(pvd_sec, 80)
+        print_catch("volume id: ${volume_id}\n")
+        print_catch("sectors: ${total} (file has ${st.len / 2048})\n")
+        let br = read_sector(fd, 17)
+        if br.len() >= 2048 && br[0] == 0u8 && field_str(br, 1, 5) == "CD001" && field_str(br, 7, 23).starts_with("EL TORITO") {
+            let catalog_sector = le32(br, 71)
+            print_catch("El Torito boot catalog at sector ${catalog_sector}\n")
+            let cat = read_sector(fd, catalog_sector)
+            if cat.len() >= 128 && cat[0] == 1u8 && cat[30] == 85u8 && cat[31] == 170u8 {
+                print_catch("  validation entry platform ${cat[1]}\n")
+            }
+            if cat.len() >= 128 {
+                print_catch("  BIOS default entry: bootable=${cat[32] == 136u8} media=${cat[33]} load-size=${le16(cat, 38)} LBA=${le32(cat, 40)}\n")
+                if cat[64] == 145u8 {
+                    print_catch("  section header platform 0xEF\n")
+                    print_catch("  UEFI entry: bootable=${cat[96] == 136u8} media=${cat[97]} load-size=${le16(cat, 102)} LBA=${le32(cat, 104)}\n")
+                }
+            }
+        } else {
+            print_catch("no El Torito boot record at sector 17\n")
+        }
+        print_catch("files:\n")
+        if !walk(fd, le32(pvd_sec, 158), le32(pvd_sec, 166), "", 0) {
+            code = 1u8
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    code
+}
+
+pub fn required_files() -> Vec<str> {
+    ["bootmgr", "boot/etfsboot.com", "efi.img", "efi/microsoft/boot/bcd"]
+}
+
+pub fn prepare(template: str, mut entries: Vec<Entry>, mut err: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = try { std.sys.Fs.stat(template)? } catch { std.sys.IoError { .. } => std.sys.Stat { kind: std.sys.FileKind.Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }
+    if st.kind != std.sys.FileKind.Dir {
+        err[0] = "template ${template} is not a directory"
+        return
+    }
+    collect_into(template, "", mut entries, mut err)?
+    if err[0] != "" {
+        return
+    }
+    sort_entries(mut entries)
+    let required = required_files()
+    let missing = ""
+    let r: u64 = 0
+    while r < required.len() {
+        if find_entry(entries, required[r]) < 0 {
+            if missing != "" {
+                missing = "${missing}, "
+            }
+            missing = "${missing}${required[r]}"
+        }
+        r = r + 1
+    }
+    if missing != "" {
+        err[0] = "template ${template} is missing required file(s): ${missing}"
+        return
+    }
+    // Upstream: ln ../efi/microsoft/boot/bcd boot/bcd
+    if find_entry(entries, "boot/bcd") < 0 {
+        let src = entries[find_entry(entries, "efi/microsoft/boot/bcd").to_u64()]
+        entries.push(Entry { rel: "boot/bcd", size: src.size, kind: src.kind, src_path: src.src_path.clone(), data: src.data.clone() })
+        sort_entries(mut entries)
+    }
+    let checks: Vec<str> = ["boot/etfsboot.com", "efi.img"]
+    let c: u64 = 0
+    while c < checks.len() {
+        let e = entries[find_entry(entries, checks[c]).to_u64()]
+        if e.size == 0 || e.size % 512 != 0 {
+            err[0] = "${checks[c]} is ${e.size} bytes; expected a non-zero multiple of 512"
+            return
+        }
+        c = c + 1
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            out(usage())?
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            out(usage())?
+            0u8
+        } else if cmd == "--version" || cmd == "-V" {
+            print_catch("ventoy-vhdiso 0.1.0 (Blood edition)\n")
+            0u8
+        } else if cmd == "build" {
+            let template = ""
+            let out_path = "ventoy_vhdboot.img"
+            let force = false
+            let bad = ""
+            let i: u64 = 1
+            while i < args.len() {
+                let a = args[i]
+                if a == "-o" || a == "--output" {
+                    if i + 1 >= args.len() {
+                        bad = "missing value for -o"
+                        i = args.len()
+                    } else {
+                        out_path = args[i + 1].clone()
+                        i = i + 2
+                    }
+                } else if a == "--force" || a == "-f" {
+                    force = true
+                    i = i + 1
+                } else if !a.starts_with("-") && template == "" {
+                    template = a.clone()
+                    i = i + 1
+                } else {
+                    bad = "unexpected argument: ${a}"
+                    i = args.len()
+                }
+            }
+            if bad != "" {
+                std.sys.Stdio.eprintln("error: ${bad}")
+                1u8
+            } else if template == "" {
+                std.sys.Stdio.eprintln("error: usage: ventoy-vhdiso build TEMPLATE_DIR [-o OUT]")
+                1u8
+            } else if std.sys.Fs.exists(out_path)? && !force {
+                std.sys.Stdio.eprintln("error: ${out_path} already exists (use --force)")
+                1u8
+            } else {
+                let entries: Vec<Entry> = Vec.new()
+                let err: Vec<str> = [""]
+                prepare(template, mut entries, mut err)?
+                if err[0] != "" {
+                    std.sys.Stdio.eprintln("error: ${err[0]}")
+                    1u8
+                } else {
+                    build_iso(entries, "VENTOY_VHDBOOT", out_path)?
+                }
+            }
+        } else if cmd == "verify-template" && args.len() == 2 {
+            let entries: Vec<Entry> = Vec.new()
+            let err: Vec<str> = [""]
+            prepare(args[1], mut entries, mut err)?
+            if err[0] != "" {
+                std.sys.Stdio.eprintln("error: ${err[0]}")
+                1u8
+            } else {
+                print_catch("OK: template ${args[1]} has all required files (${entries.len()} entries incl. boot/bcd)\n")
+                0u8
+            }
+        } else if cmd == "inspect" && args.len() == 2 {
+            inspect_iso(args[1])?
+        } else {
+            std.sys.Stdio.eprintln("error: unknown command: ${cmd}")
+            std.sys.Stdio.eprintln(usage())
+            1u8
+        }
+    }
+}
+
+
+test "iso names" {
+    assert iso_name("BOOTMGR", false) == "BOOTMGR"
+    assert iso_name("boot.wim", false) == "BOOT.WIM"
+    assert iso_name("microsoft", true) == "MICROSOFT"
+    assert iso_name("etfsboot.com", false) == "ETFSBOOT.COM"
+}
